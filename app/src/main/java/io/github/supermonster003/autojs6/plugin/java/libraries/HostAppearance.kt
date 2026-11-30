@@ -2,6 +2,7 @@ package io.github.supermonster003.autojs6.plugin.java.libraries
 
 import android.content.Context
 import android.content.res.Configuration
+import android.content.res.Resources
 import android.net.Uri
 import android.os.Bundle
 import org.autojs.plugin.common.api.AutoJs6HostSettingsContract as Contract
@@ -22,6 +23,8 @@ internal data class HostAppearance(
     val primary: Int?,
     val primaryDark: Int?,
     val accent: Int?,
+    /** The night mode policy of AutoJs6 is to follow the system. zh-CN: AutoJs6 的夜间模式策略为跟随系统. */
+    val followsSystem: Boolean = false,
 ) {
 
     /** [base] with the host's language and night mode applied. zh-CN: 应用了宿主语言与夜间模式的 [base]. */
@@ -56,13 +59,15 @@ internal data class HostAppearance(
 
         /**
          * The appearance for a new page: asks the host on a worker and waits at most [TIMEOUT_MILLIS]; the last answer
-         * serves when the host is slow (a cold start of AutoJs6), the system when it never answered.
+         * serves when the host is slow (a cold start of AutoJs6), then the copy the previous process stored
+         * ([HostAppearanceCopy]), and the system when it never answered.
          * zh-CN: 新页面的外观: 在工作线程询问宿主并至多等待 [TIMEOUT_MILLIS]; 宿主较慢 (AutoJs6 冷启动) 时使用上次的应答, 从未应答时跟随系统.
          */
         fun load(context: Context): HostAppearance {
             val application = context.applicationContext ?: context
             val future = executor.submit<HostAppearance> { query(application) }
-            return runCatching { future.get(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS) }.getOrNull() ?: cached ?: SYSTEM
+            val answer = runCatching { future.get(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS) }.getOrNull()
+            return answer ?: cached ?: HostAppearanceCopy.load(application) ?: SYSTEM
         }
 
         /** Asks the host again on a worker and passes the answer to [callback] there. zh-CN: 在工作线程重新询问宿主, 并在该线程把应答交给 [callback]. */
@@ -71,12 +76,19 @@ internal data class HostAppearance(
             executor.execute { callback(query(application)) }
         }
 
+        /** Replaced by instrumentation only. zh-CN: 仅供仪器测试替换. */
+        @Volatile
+        internal var reader: (Context) -> HostAppearance? = ::ask
+
         private fun query(context: Context): HostAppearance {
-            val answer = runCatching {
-                context.contentResolver.call(Uri.parse(Contract.CONTENT_URI), Contract.METHOD_GET_SETTINGS, null, null)?.let(::parse)
-            }.getOrNull()
+            val answer = reader(context)
+            if (answer == null || answer != (cached ?: HostAppearanceCopy.load(context))) HostAppearanceCopy.store(context, answer)
             return (answer ?: SYSTEM).also { cached = it }
         }
+
+        private fun ask(context: Context): HostAppearance? = runCatching {
+            context.contentResolver.call(Uri.parse(Contract.CONTENT_URI), Contract.METHOD_GET_SETTINGS, null, null)?.let(::parse)
+        }.getOrNull()
 
         private fun parse(answer: Bundle): HostAppearance? {
             if (answer.hasFileDescriptors()) return null
@@ -100,6 +112,7 @@ internal data class HostAppearance(
                 primary = color(Contract.KEY_THEME_COLOR_PRIMARY) ?: return null,
                 primaryDark = color(Contract.KEY_THEME_COLOR_PRIMARY_DARK) ?: return null,
                 accent = color(Contract.KEY_THEME_COLOR_ACCENT) ?: return null,
+                followsSystem = value(Contract.KEY_DARK_MODE_POLICY) == Contract.DARK_MODE_FOLLOW_SYSTEM,
             )
         }
 
@@ -113,3 +126,70 @@ internal data class HostAppearance(
     }
 
 }
+
+/**
+ * The last host appearance stored for the next process: a cache, not a user choice, so neither a
+ * settings export nor a backup lists it. Pure JVM apart from the preferences.
+ */
+internal object HostAppearanceCopy {
+    const val FILE = "host-appearance"
+    private const val KEY_LANGUAGE_TAG = "languageTag"
+    private const val KEY_DARK = "dark"
+    private const val KEY_PRIMARY = "primary"
+    private const val KEY_PRIMARY_DARK = "primaryDark"
+    private const val KEY_ACCENT = "accent"
+    private const val KEY_FOLLOWS_SYSTEM = "followsSystem"
+
+    /** The preference entries of [appearance]; empty unless the host answered (every part is known). */
+    fun entries(appearance: HostAppearance): Map<String, Any> = linkedMapOf(
+        KEY_LANGUAGE_TAG to appearance.languageTag,
+        KEY_DARK to appearance.dark,
+        KEY_PRIMARY to appearance.primary,
+        KEY_PRIMARY_DARK to appearance.primaryDark,
+        KEY_ACCENT to appearance.accent,
+        KEY_FOLLOWS_SYSTEM to appearance.followsSystem,
+    ).mapNotNull { (key, value) -> value?.let { key to it } }.toMap()
+
+    /** The stored copy, or null when a part is missing or malformed. */
+    fun fromStored(values: Map<String, *>): HostAppearance? {
+        return HostAppearance(
+            languageTag = (values[KEY_LANGUAGE_TAG] as? String)
+                ?.takeIf { Locale.forLanguageTag(it).language.isNotBlank() } ?: return null,
+            dark = values[KEY_DARK] as? Boolean ?: return null,
+            primary = values[KEY_PRIMARY] as? Int ?: return null,
+            primaryDark = values[KEY_PRIMARY_DARK] as? Int ?: return null,
+            accent = values[KEY_ACCENT] as? Int ?: return null,
+            followsSystem = values[KEY_FOLLOWS_SYSTEM] as? Boolean ?: return null,
+        )
+    }
+
+    /**
+     * The copy for the first frame of a process. Of an AutoJs6 that follows the system only the
+     * policy is kept: its night mode is the system's now, which may have changed since.
+     */
+    fun load(context: Context): HostAppearance? = runCatching { fromStored(preferences(context).all) }.getOrNull()
+        ?.let { copy -> if (copy.followsSystem) copy.copy(dark = systemDark()) else copy }
+
+    /** Stores [appearance]; null clears the copy, so a missing host falls back to the system. */
+    fun store(context: Context, appearance: HostAppearance?) {
+        val editor = preferences(context).edit().clear()
+        appearance?.let(::entries)?.forEach { (key, value) ->
+            when (value) {
+                is Int -> editor.putInt(key, value)
+                is Boolean -> editor.putBoolean(key, value)
+                else -> editor.putString(key, value.toString())
+            }
+        }
+        editor.apply()
+    }
+
+    private fun preferences(context: Context) =
+        (context.applicationContext ?: context).getSharedPreferences(FILE, Context.MODE_PRIVATE)
+}
+
+/**
+ * The night mode of the process: the system's, or the recorded one while there is one. The
+ * configuration of an Activity can still carry the old mode while a recorded one is being replaced.
+ */
+internal fun systemDark(): Boolean = Resources.getSystem().configuration.uiMode and
+    Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
